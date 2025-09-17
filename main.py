@@ -261,6 +261,41 @@ async def validate_upload(file_id: str = Query(...), target: Optional[str] = Que
     }
 
 
+@app.get("/conversations-by-file")
+async def get_conversations_by_file(db: Database = Depends(get_db)):
+    conversations_collection = db.conversations
+    files_collection = db.files
+
+    conversations_by_file = {}
+
+    # Récupérer toutes les conversations
+    for conv in conversations_collection.find().sort("updated_at", -1):
+        file_id = str(conv["file_id"])
+
+        # Récupérer les infos du fichier
+        file_doc = files_collection.find_one({"_id": ObjectId(file_id)})
+        if not file_doc:
+            continue
+
+        if file_id not in conversations_by_file:
+            conversations_by_file[file_id] = {
+                "file_id": file_id,
+                "file_name": file_doc["name"],
+                "conversations": []
+            }
+
+        conversations_by_file[file_id]["conversations"].append({
+            "id": str(conv["_id"]),
+            "file_context_id": str(conv.get("file_context_id", "")),
+            "title": conv.get("title", "Sans titre"),
+            "message_count": len(conv.get("messages", [])),
+            "created_at": conv["created_at"],
+            "updated_at": conv["updated_at"],
+            "status": conv.get("status", "active")
+        })
+
+    return list(conversations_by_file.values())
+
 @app.get("/conversations")
 async def get_conversations(db: Database = Depends(get_db)):
     conversations_collection = db.conversations
@@ -364,12 +399,24 @@ async def create_new_conversation(request: dict, db: Database = Depends(get_db))
     file_context_result = file_contexts_collection.insert_one(file_context)
     file_context_id = file_context_result.inserted_id
 
-    # Créer une nouvelle conversation
+    # Créer une nouvelle conversation avec un titre significatif
+    conversation_title = f"{file_doc['name']} - {datetime.now().strftime('%d/%m/%Y %H:%M')}"
+
     conversation = {
         "file_id": ObjectId(file_id),
         "file_context_id": file_context_id,
-        "title": f"Analysis - {file_doc['name']} - {datetime.now().strftime('%d/%m/%Y')}",
-        "messages": [],
+        "title": conversation_title,
+        "messages": [
+            {
+                "id": str(uuid.uuid4()),
+                "content": f"Nouvelle conversation créée pour le fichier {file_doc['name']}",
+                "sender": "system",
+                "agent_type": "system",
+                "message_type": "text",
+                "timestamp": datetime.now(),
+                "data": None
+            }
+        ],
         "created_at": datetime.now(),
         "updated_at": datetime.now(),
         "status": "active"
@@ -395,9 +442,6 @@ async def create_new_conversation(request: dict, db: Database = Depends(get_db))
 async def websocket_endpoint(websocket: WebSocket, db: Database = Depends(get_db)):
     global interface_agent
 
-    file_contexts_collection = db.file_contexts
-    conversations_collection = db.conversations
-
     await websocket.accept()
 
     try:
@@ -406,29 +450,13 @@ async def websocket_endpoint(websocket: WebSocket, db: Database = Depends(get_db
             await websocket.send_text(json.dumps({"type": "error", "message": "File context ID manquant"}))
             return
 
-        file_context = file_contexts_collection.find_one({"_id": ObjectId(file_context_id)})
-        if not file_context:
-            await websocket.send_text(json.dumps({"type": "error", "message": "Contexte non trouvé"}))
-            return
-
-        # Vérifier si un modèle existe déjà
-        models_collection = db.models
-        existing_model = models_collection.find_one({"file_context_id": ObjectId(file_context_id)})
-
-        if existing_model:
-            await websocket.send_text(json.dumps({
-                "type": "agent_response",
-                "agent": "chef-projet",
-                "content": f"✅ Modèle existant détecté pour {file_context['name']}. Prêt à analyser!",
-                "messageType": "text"
-            }))
-        else:
-            await websocket.send_text(json.dumps({
-                "type": "agent_response",
-                "agent": "chef-projet",
-                "content": f"✅ Prêt à analyser {file_context['name']}. Je vais créer un nouveau modèle.",
-                "messageType": "text"
-            }))
+        # Message de bienvenue
+        await websocket.send_text(json.dumps({
+            "type": "agent_response",
+            "agent": "system",
+            "content": "✅ Connecté et prêt à analyser vos données",
+            "messageType": "text"
+        }))
 
         while True:
             data = await websocket.receive_text()
@@ -441,48 +469,22 @@ async def websocket_endpoint(websocket: WebSocket, db: Database = Depends(get_db
                 await websocket.send_text(json.dumps({"type": "error", "message": "Prompt manquant"}))
                 continue
 
-            # Sauvegarder le message dans la conversation
-            if conversation_id:
-                user_message = {
-                    "id": str(uuid.uuid4()),
-                    "content": prompt,
-                    "sender": "user",
-                    "agent_type": None,
-                    "message_type": "text",
-                    "timestamp": datetime.now(),
-                    "data": None
-                }
+            # Accusé de réception immédiat
+            await websocket.send_text(json.dumps({
+                "type": "acknowledgment",
+                "message": "Demande reçue"
+            }))
 
-                conversations_collection.update_one(
-                    {"_id": ObjectId(conversation_id)},
-                    {"$push": {"messages": user_message}, "$set": {"updated_at": datetime.now()}}
-                )
-
-            # Envoyer à l'agent chef
-            msg = Message(to="chefagent@localhost")
-            msg.sender = "interface@localhost"
-            msg.body = json.dumps({
-                "prompt": prompt,
-                "file_context_id": file_context_id,
-                "file_id": str(file_context["file_id"]),
-                "file_name": file_context["name"],
-                "target": file_context.get("target"),
-                "columns": file_context.get("columns", []),
-                "conversation_id": conversation_id,
-                "existing_model": existing_model is not None
-            })
-
+            # Envoyer aux agents SPADE
             if interface_agent:
+                msg = Message(to="chefagent@localhost")
+                msg.sender = "interface@localhost"
+                msg.body = json.dumps({
+                    "prompt": prompt,
+                    "file_context_id": file_context_id,
+                    "conversation_id": conversation_id
+                })
                 await interface_agent.send(msg)
-                await websocket.send_text(json.dumps({
-                    "type": "acknowledgment",
-                    "message": "Demande en traitement"
-                }))
-            else:
-                await websocket.send_text(json.dumps({
-                    "type": "error",
-                    "message": "Système non prêt"
-                }))
 
     except WebSocketDisconnect:
         logger.info("WebSocket déconnecté")
