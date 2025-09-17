@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+spade
+spade-llm
+pandas
+numpy
+scikit-learn
+matplotlib
+seaborn
+pycaret
+joblib
+aiohttp
+openpyxl
+cuml
+hashlib  # Pour hash du prompt
